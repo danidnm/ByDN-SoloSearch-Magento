@@ -18,6 +18,13 @@ use Magento\InventorySalesApi\Api\Data\SalesChannelInterface;
  */
 class ProductFieldsBuilder
 {
+    // Collection column holding the in-stock flag, the same name with MSI and with the legacy
+    // single-stock inventory (see joinStockData())
+    const STOCK_COLUMN = 'is_salable';
+
+    // Collection flag Magento\CatalogInventory\Helper\Stock checks before joining the stock status
+    const STOCK_STATUS_FILTER_FLAG = 'has_stock_status_filter';
+
     // Feed fields always computed directly from the product (see buildFields()), regardless of
     // field_mapping - any field_mapping row using one of these names is ignored, since the
     // structural value always wins.
@@ -80,6 +87,11 @@ class ProductFieldsBuilder
     private $stockConfiguration;
 
     /**
+     * @var \Magento\CatalogInventory\Model\ResourceModel\Stock\Status
+     */
+    private $stockStatusResource;
+
+    /**
      * @var \Magento\Catalog\Model\Product\Visibility
      */
     private $productVisibility;
@@ -120,20 +132,13 @@ class ProductFieldsBuilder
     private $fieldMapping = [];
 
     /**
-     * Name of the collection column holding the in-stock flag for the current getCollection()
-     * call: "is_salable" under MSI, "is_in_stock" with the legacy single-stock inventory.
-     *
-     * @var string
-     */
-    private $stockColumnName = 'is_in_stock';
-
-    /**
      * @param \Magento\Framework\ObjectManagerInterface $objectManager
      * @param \Magento\Framework\Module\Manager $moduleManager
      * @param \Magento\Store\Model\StoreManagerInterface $storeManager
      * @param \Magento\Catalog\Model\ResourceModel\Product\CollectionFactory $productCollectionFactory
      * @param \Magento\Catalog\Model\ResourceModel\Category\CollectionFactory $categoryCollectionFactory
      * @param \Magento\CatalogInventory\Api\StockConfigurationInterface $stockConfiguration
+     * @param \Magento\CatalogInventory\Model\ResourceModel\Stock\Status $stockStatusResource
      * @param \Magento\Catalog\Model\Product\Visibility $productVisibility
      * @param \Bydn\SoloSearch\Helper\Config $config
      */
@@ -144,6 +149,7 @@ class ProductFieldsBuilder
         \Magento\Catalog\Model\ResourceModel\Product\CollectionFactory $productCollectionFactory,
         \Magento\Catalog\Model\ResourceModel\Category\CollectionFactory $categoryCollectionFactory,
         \Magento\CatalogInventory\Api\StockConfigurationInterface $stockConfiguration,
+        \Magento\CatalogInventory\Model\ResourceModel\Stock\Status $stockStatusResource,
         \Magento\Catalog\Model\Product\Visibility $productVisibility,
         \Bydn\SoloSearch\Helper\Config $config
     ) {
@@ -153,6 +159,7 @@ class ProductFieldsBuilder
         $this->productCollectionFactory = $productCollectionFactory;
         $this->categoryCollectionFactory = $categoryCollectionFactory;
         $this->stockConfiguration = $stockConfiguration;
+        $this->stockStatusResource = $stockStatusResource;
         $this->productVisibility = $productVisibility;
         $this->config = $config;
     }
@@ -160,7 +167,7 @@ class ProductFieldsBuilder
     /**
      * Builds the product collection for a store view, applying every relevant SoloSearch config
      * option - the single entry point that primes every bit of per-store state buildFields() then
-     * reads (store id, field mapping, currency, category names, which stock column got joined).
+     * reads (store id, field mapping, currency, category names) and joins the salable flag.
      * Callers must always go through here before calling buildFields(), for any store.
      *
      * $skus and $productIds are alternative, independent ways to restrict which products come
@@ -235,8 +242,8 @@ class ProductFieldsBuilder
      * field_mapping - a field_mapping row using one of these names is ignored below.
      *
      * $product must come from a getCollection() call for the same store, made earlier in the same
-     * request - this method reads the per-store state (field mapping, currency, category names,
-     * stock column) that call primed, it doesn't prime any of it itself.
+     * request - this method reads the per-store state (field mapping, currency, category names)
+     * and the salable flag that call primed, it doesn't prime any of it itself.
      *
      * @param \Magento\Catalog\Model\Product $product
      * @return array<string, mixed>
@@ -334,11 +341,14 @@ class ProductFieldsBuilder
     }
 
     /**
-     * Joins in-stock data into the product collection, resolving it per-store via MSI (multiple
-     * stocks can exist, each store view can be assigned a different one, so stock can genuinely
-     * differ between the feeds of two store views) when available, falling back to the legacy
-     * single-stock inventory otherwise. Either way, the joined column is exposed as
-     * $this->stockColumnName so the rest of the class doesn't need to care which path was taken.
+     * Joins the salable flag the storefront uses into the product collection, exposed as the
+     * STOCK_COLUMN column whichever inventory is active:
+     * - MSI: resolved per store (multiple stocks can exist, each website can be assigned a
+     *   different one, so stock can genuinely differ between the feeds of two store views).
+     * - Legacy single-stock inventory: the stock status index (cataloginventory_stock_status), not
+     *   the product's own stock item flag (cataloginventory_stock_item.is_in_stock). For bundles
+     *   and other composite products only the index accounts for their children and for "manage
+     *   stock" being off, so the raw flag can say "out of stock" for a product the storefront sells.
      *
      * @param \Magento\Catalog\Model\ResourceModel\Product\Collection $collection
      * @param bool $filterInStock
@@ -352,25 +362,15 @@ class ProductFieldsBuilder
                 \Magento\InventoryCatalog\Model\ResourceModel\AddStockDataToCollection::class
             );
             $addStockDataToCollection->execute($collection, $filterInStock, $stockId);
-            $this->stockColumnName = 'is_salable';
 
             return;
         }
 
-        $collection->joinField(
-            'is_in_stock',
-            'cataloginventory_stock_item',
-            'is_in_stock',
-            'product_id=entity_id',
-            '{{table}}.stock_id=1',
-            $filterInStock ? 'inner' : 'left'
-        );
+        $this->stockStatusResource->addStockDataToCollection($collection, $filterInStock);
 
-        if ($filterInStock) {
-            $collection->addFieldToFilter('is_in_stock', 1);
-        }
-
-        $this->stockColumnName = 'is_in_stock';
+        // In the frontend area Magento's own AddStockStatusToCollection plugin joins the same
+        // table on load (with its own in-stock filter) unless this flag says it is already there
+        $collection->setFlag(self::STOCK_STATUS_FILTER_FLAG, true);
     }
 
     /**
@@ -512,15 +512,15 @@ class ProductFieldsBuilder
     }
 
     /**
-     * Returns "in_stock" or "out_of_stock" for a product, using whichever column joinStockData()
-     * exposed (MSI or legacy).
+     * Returns "in_stock" or "out_of_stock" for a product, from the salable flag joinStockData()
+     * added to the collection.
      *
      * @param \Magento\Catalog\Model\Product $product
      * @return string
      */
     private function getProductStockValue(\Magento\Catalog\Model\Product $product)
     {
-        return $product->getData($this->stockColumnName) ? 'in_stock' : 'out_of_stock';
+        return $product->getData(self::STOCK_COLUMN) ? 'in_stock' : 'out_of_stock';
     }
 
     /**
